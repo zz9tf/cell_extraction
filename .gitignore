@@ -241,6 +241,15 @@ roise/outputs/**
 roise/logs/**
 roise/checkpoints/**
 roise/results/**
+roise/splits/**
+roise/debug_*.py
+roise/optimize_*.py
+roise/performance_*.py
+roise/detailed_*.py
+roise/test_*.py
+roise/count_*.py
+roise/copy_*.py
+roise/fast_copy*.py
 
 # Cell detection results and StarDist outputs
 cell_detection/StarDist/**/he_results_*/
@@ -273,3 +282,38 @@ cell_detection/qupath/**/results/**
 *.tar
 *.tar.gz
 *.7z
+
+# Training and data processing temporary files
+**/temp_*
+**/tmp_*
+**/*_temp.*
+**/*_tmp.*
+**/*_backup.*
+**/*_old.*
+
+# Parquet data files (large datasets)
+**/*.parquet
+**/*.pq
+
+# Training logs and outputs
+**/training_logs/
+**/validation_logs/
+**/prediction_*.pqt
+**/predictions_*.parquet
+
+# Environment and configuration files
+**/.env.local
+**/config.local.*
+**/settings.local.*
+
+# IDE and editor files
+**/.vscode/settings.json
+**/.idea/workspace.xml
+**/.idea/tasks.xml
+**/.idea/dictionaries/
+**/.idea/shelf/
+
+# OS generated files
+**/.DS_Store
+**/Thumbs.db
+**/.directory

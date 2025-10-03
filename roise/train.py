@@ -5,9 +5,11 @@
 
 import argparse
 import os
+from tqdm import tqdm
+from torch.utils.data import Dataset, DataLoader
 from patch_dataset import PatchImageDataset, get_default_transforms, collate_fn
-from torch.utils.data import DataLoader
 from model import ProteinPredictor
+
 
 def main():
     """优化的训练主函数"""
@@ -15,11 +17,11 @@ def main():
     parser.add_argument("--root", required=True, help="项目根目录")
     parser.add_argument("--data-file", required=True, help="数据parquet文件路径")
     parser.add_argument("--target-biomarkers", nargs="+", default=['HE', 'CD3', 'CD8'], help="目标生物标记物")
-    parser.add_argument("--batch-size", type=int, default=32, help="批次大小")
+    parser.add_argument("--batch-size", type=int, default=64, help="批次大小")
     parser.add_argument("--lr", type=float, default=1e-4, help="学习率")
     parser.add_argument("--eval-interval", type=int, default=1000, help="验证间隔")
     parser.add_argument("--patience", type=int, default=5000, help="早停耐心值")
-    parser.add_argument("--num-workers", type=int, default=4, help="数据加载工作进程数")
+    parser.add_argument("--num-workers", type=int, default=8, help="数据加载工作进程数")
     parser.add_argument("--patch-size", type=int, default=128, help="patch大小")
     parser.add_argument("--use-zarr", action="store_true", default=True, help="使用zarr直接加载")
     parser.add_argument("--zarr-marker", type=str, default="HE", help="zarr marker名称")
@@ -61,20 +63,33 @@ def main():
         target_biomarkers=args.target_biomarkers,
         use_zarr=args.use_zarr,
         zarr_marker=args.zarr_marker,
+        cache_row_groups=True,  # 启用行组缓存
+        max_cached_row_groups=1,  # 最多缓存5个行组
     )
     
     val_dataset = PatchImageDataset(
         parquet_path=val_file,
         patch_size=args.patch_size,
         transform=transform_eval,
-        cache_images=True,  # 验证时缓存，提高速度
+        cache_images=True,  # 缓存图像
         target_biomarkers=args.target_biomarkers,
         use_zarr=args.use_zarr,
         zarr_marker=args.zarr_marker,
+        cache_row_groups=True,  # 启用行组缓存
+        max_cached_row_groups=1,  # 最多缓存5个行组
     )
     
     print(f"✅ 训练数据集大小: {len(train_dataset)}")
     print(f"✅ 验证数据集大小: {len(val_dataset)}")
+    
+    # 预加载验证集图片patch到内存
+    print("\n🔄 预加载验证集图片patch到内存...")
+    print("⏳ 这可能需要几分钟时间，请耐心等待...")
+    
+    # 先预加载所有图片patch
+    val_dataset.preload_all_patches()
+    
+    print(f"✅ 验证集图片patch预加载完成！")
     
     # 创建DataLoader
     print("\n🔄 创建DataLoader...")
@@ -89,7 +104,7 @@ def main():
     
     val_loader = DataLoader(
         val_dataset,
-        batch_size=args.batch_size * 2,  # 验证时使用更大的批次
+        batch_size=args.batch_size,  # 验证时使用相同批次大小
         shuffle=False,
         num_workers=args.num_workers,
         collate_fn=collate_fn,

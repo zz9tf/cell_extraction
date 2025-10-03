@@ -40,6 +40,12 @@ print "   Output: " + dirOutput
 print "   Case ID: " + caseID
 print "   Target size: " + targetSize + " pixels"
 
+// 图像诊断信息
+print "Image diagnostics:"
+print "   Image dimensions: " + imageWidth + " x " + imageHeight
+print "   Pixel size: " + String.format("%.3f", server.getPixelCalibration().getAveragedPixelSize()) + " μm/pixel"
+print "   Image type: " + server.getClass().getSimpleName()
+
 print "Starting TMA circular core extraction..."
 print "Output directory: " + dirOutput
 
@@ -50,19 +56,97 @@ def isTMADearrayed = hierarchy.getTMAGrid() != null
 if (!isTMADearrayed) {
     print "Running TMA dearraying..."
     
-    // 运行TMA去阵列化插件
-    runPlugin('qupath.imagej.detect.dearray.TMADearrayerPluginIJ', 
-        '{"coreDiameterMM":1.9,"labelsHorizontal":"1-6","labelsVertical":"1-12","labelOrder":"Row first","densityThreshold":5,"boundsScale":105}')
+    // 根据文件名判断标记类型，调整检测参数
+    def markerType = "default"
+    if (filename.toLowerCase().contains("cd3")) {
+        markerType = "cd3"
+    } else if (filename.toLowerCase().contains("cd8")) {
+        markerType = "cd8"
+    } else if (filename.toLowerCase().contains("he")) {
+        markerType = "he"
+    }
     
-    // 重新获取层次结构
-    hierarchy = getCurrentHierarchy()
-    isTMADearrayed = hierarchy.getTMAGrid() != null
+    print "Detected marker type: " + markerType
     
-    if (isTMADearrayed) {
-        print "TMA dearraying completed"
-    } else {
-        print "TMA dearraying failed"
-        return
+    // 根据标记类型使用不同的检测参数
+    def pluginParams = ""
+    switch (markerType) {
+        case "cd3":
+        case "cd8":
+            // CD3/CD8: 降低密度阈值，增加边界缩放，使用更宽松的参数
+            pluginParams = '{"coreDiameterMM":1.9,"labelsHorizontal":"1-6","labelsVertical":"1-12","labelOrder":"Row first","densityThreshold":2,"boundsScale":120}'
+            print "Using CD3/CD8 optimized parameters (lower density threshold)"
+            break
+        case "he":
+            // HE: 使用标准参数
+            pluginParams = '{"coreDiameterMM":1.9,"labelsHorizontal":"1-6","labelsVertical":"1-12","labelOrder":"Row first","densityThreshold":5,"boundsScale":105}'
+            print "Using HE standard parameters"
+            break
+        default:
+            // 默认参数，但尝试多种阈值
+            pluginParams = '{"coreDiameterMM":1.9,"labelsHorizontal":"1-6","labelsVertical":"1-12","labelOrder":"Row first","densityThreshold":3,"boundsScale":110}'
+            print "Using default parameters with adjusted threshold"
+            break
+    }
+    
+    // 尝试多种参数组合
+    def success = false
+    def paramSets = [
+        pluginParams,  // 主要参数
+        '{"coreDiameterMM":1.9,"labelsHorizontal":"1-6","labelsVertical":"1-12","labelOrder":"Row first","densityThreshold":1,"boundsScale":130}',  // 更宽松
+        '{"coreDiameterMM":1.9,"labelsHorizontal":"1-6","labelsVertical":"1-12","labelOrder":"Row first","densityThreshold":8,"boundsScale":100}'   // 更严格
+    ]
+    
+    for (int i = 0; i < paramSets.size() && !success; i++) {
+        print "Trying parameter set " + (i + 1) + ": " + paramSets[i]
+        
+        try {
+            runPlugin('qupath.imagej.detect.dearray.TMADearrayerPluginIJ', paramSets[i])
+            
+            // 重新获取层次结构
+            hierarchy = getCurrentHierarchy()
+            isTMADearrayed = hierarchy.getTMAGrid() != null
+            
+            if (isTMADearrayed) {
+                def detectedCores = hierarchy.getTMAGrid().getTMACoreList().findAll().size()
+                print "Parameter set " + (i + 1) + " detected " + detectedCores + " cores"
+                
+                // 如果检测到的核心数量合理（至少50个），认为成功
+                if (detectedCores >= 50) {
+                    success = true
+                    print "TMA dearraying completed with parameter set " + (i + 1)
+                } else {
+                    print "Too few cores detected, trying next parameter set..."
+                }
+            }
+        } catch (Exception e) {
+            print "Parameter set " + (i + 1) + " failed: " + e.getMessage()
+        }
+    }
+    
+    if (!success) {
+        print "All automatic TMA dearraying attempts failed"
+        print "Attempting manual grid creation as fallback..."
+        
+        // 手动创建TMA网格作为备选方案
+        try {
+            print "Attempting to create manual TMA grid..."
+            // 使用QuPath的TMA网格创建功能
+            runPlugin('qupath.imagej.detect.dearray.TMADearrayerPluginIJ', 
+                '{"coreDiameterMM":1.9,"labelsHorizontal":"1-6","labelsVertical":"1-12","labelOrder":"Row first","densityThreshold":0.5,"boundsScale":150}')
+            
+            hierarchy = getCurrentHierarchy()
+            isTMADearrayed = hierarchy.getTMAGrid() != null
+            
+            if (isTMADearrayed) {
+                def detectedCores = hierarchy.getTMAGrid().getTMACoreList().findAll().size()
+                print "Manual grid creation detected " + detectedCores + " cores"
+            }
+        } catch (Exception e) {
+            print "Manual grid creation also failed: " + e.getMessage()
+            print "Please check the image quality and consider manual annotation"
+            return
+        }
     }
 } else {
     print "TMA already dearrayed"
@@ -156,9 +240,14 @@ for (core in cores) {
             outputFilename = caseID + "_" + coreLabel + "_circular.png"
         }
         def outputFile = new File(dirOutput, outputFilename)
-        ImageIO.write(rotated, "png", outputFile)
         
-        print "   Saved: " + outputFilename + " (" + tileImage.getWidth() + "x" + tileImage.getHeight() + ")"
+        // 检查文件是否已存在
+        if (outputFile.exists()) {
+            print "   Skipped (already exists): " + outputFilename
+        } else {
+            ImageIO.write(rotated, "png", outputFile)
+            print "   Saved: " + outputFilename + " (" + tileImage.getWidth() + "x" + tileImage.getHeight() + ")"
+        }
         
         coreNum++
         

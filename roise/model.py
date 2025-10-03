@@ -177,6 +177,9 @@ class ProteinPredictor:
         self.optimizer = optim.Adam(self.model.parameters(), lr=self.learning_rate)
         self.scheduler = ReduceLROnPlateau(self.optimizer, mode="max", factor=0.5, patience=10, verbose=True)
         self.criterion = self.masked_mse_loss
+        
+        self.run_dir = os.path.join(self.root_dir, "runs")
+        os.makedirs(self.run_dir, exist_ok=True)
 
     # =====================
     # Model & Loss utilities
@@ -248,7 +251,6 @@ class ProteinPredictor:
         """
         assert self.model is not None
         model = self.model
-        model.eval()
 
         # 推断标签名
         if pred_biomarkers is None:
@@ -262,9 +264,6 @@ class ProteinPredictor:
         total_count = 0
         rows: List[List[float]] = []
 
-        run_dir = os.path.join(self.root_dir, "runs")
-        os.makedirs(run_dir, exist_ok=True)
-
         for batch in tqdm(data_loader):
             if batch is None:
                 continue
@@ -275,10 +274,12 @@ class ProteinPredictor:
             valid_mask = valid_mask.to(self.device).bool()
 
             outputs = model(inputs)
-            diff = outputs - exp_vec
-            sq = (diff * diff)[valid_mask]
-            total_sq_error += float(sq.sum().item())
-            total_count += int(valid_mask.sum().item())
+            batch_loss = self.criterion(outputs, exp_vec, valid_mask)
+            batch_valid_count = int(valid_mask.sum().item())
+            
+            # 累加加权损失（而不是平均损失）
+            total_sq_error += batch_loss * batch_valid_count
+            total_count += batch_valid_count
 
             if save_predictions:
                 outputs_np = outputs.detach().cpu().numpy()
@@ -297,7 +298,7 @@ class ProteinPredictor:
                 + [f"pred_{x}" for x in pred_biomarkers]
                 + [f"gt_{x}" for x in bm_labels],
             )
-            out_path = os.path.join(run_dir, save_filename)
+            out_path = os.path.join(self.run_dir, save_filename)
             eval_df.to_parquet(out_path)
 
         return float(val_mse)

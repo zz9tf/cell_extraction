@@ -66,6 +66,7 @@ echo "--------------------------------"
 python train.py \
     --root "$PROJECT_ROOT" \
     --target-biomarkers CD3 CD8 CD20 CD68 CD163 MHC1 PDL1 \
+    --data-file "$DATASET_FILE" \
     --batch-size 32 \
     --lr 1e-4 \
     --eval-interval 1000 \

@@ -2,18 +2,18 @@
 set -euo pipefail
 
 # 配置参数
-NUM_CONTAINERS=7  # 固定启动7个容器，每个运行不同的标记脚本
+NUM_CONTAINERS=7  # 当前启用的容器数量
 SCRIPT_DIR="/home/zheng/zheng/rosie_reproduce/core_extraction"
 
-# 定义7个不同的标记脚本和对应的输出目录
+# 定义标记和对应的输入/输出目录
 MARKERS=(
-    "CD3:/home/zheng/zheng/mini2/hancock_data/TMA/TMA_TumorCenter_1024/CD3"
-    "CD8:/home/zheng/zheng/mini2/hancock_data/TMA/TMA_TumorCenter_1024/CD8"
-    "CD56:/home/zheng/zheng/mini2/hancock_data/TMA/TMA_TumorCenter_1024/CD56"
-    "CD68:/home/zheng/zheng/mini2/hancock_data/TMA/TMA_TumorCenter_1024/CD68"
-    "CD163:/home/zheng/zheng/mini2/hancock_data/TMA/TMA_TumorCenter_1024/CD163"
-    "MHC1:/home/zheng/zheng/mini2/hancock_data/TMA/TMA_TumorCenter_1024/MHC1"
-    "PDL1:/home/zheng/zheng/mini2/hancock_data/TMA/TMA_TumorCenter_1024/PDL1"
+    "CD3:/home/zheng/zheng/mini2/hancock_data/TMA/TMA_TumorCenter/CD3:/home/zheng/zheng/mini2/hancock_data/TMA/TMA_TumorCenter_1024/CD3"
+    "CD8:/home/zheng/zheng/mini2/hancock_data/TMA/TMA_TumorCenter/CD8:/home/zheng/zheng/mini2/hancock_data/TMA/TMA_TumorCenter_1024/CD8"
+    "CD56:/home/zheng/zheng/mini2/hancock_data/TMA/TMA_TumorCenter/CD56:/home/zheng/zheng/mini2/hancock_data/TMA/TMA_TumorCenter_1024/CD56"
+    "CD68:/home/zheng/zheng/mini2/hancock_data/TMA/TMA_TumorCenter/CD68:/home/zheng/zheng/mini2/hancock_data/TMA/TMA_TumorCenter_1024/CD68"
+    "CD163:/home/zheng/zheng/mini2/hancock_data/TMA/TMA_TumorCenter/CD163:/home/zheng/zheng/mini2/hancock_data/TMA/TMA_TumorCenter_1024/CD163"
+    "MHC1:/home/zheng/zheng/mini2/hancock_data/TMA/TMA_TumorCenter/MHC1:/home/zheng/zheng/mini2/hancock_data/TMA/TMA_TumorCenter_1024/MHC1"
+    "PDL1:/home/zheng/zheng/mini2/hancock_data/TMA/TMA_TumorCenter/PDL1:/home/zheng/zheng/mini2/hancock_data/TMA/TMA_TumorCenter_1024/PDL1"
 )
 
 # 清理可能存在的旧容器
@@ -25,16 +25,19 @@ start_qupath_container() {
     local container_id=$1
     local marker_info=$2
     local marker_name=$(echo "$marker_info" | cut -d':' -f1)
-    local output_dir=$(echo "$marker_info" | cut -d':' -f2)
+    local input_dir=$(echo "$marker_info" | cut -d':' -f2)
+    local output_dir=$(echo "$marker_info" | cut -d':' -f3)
     local container_name="qupath-parallel-${marker_name,,}"
     local base_port=$((8080 + container_id))
     
     echo "🚀 启动容器 ${container_name} 处理 ${marker_name} 标记..."
+    echo "   输入目录: $input_dir"
+    echo "   输出目录: $output_dir"
     
     # 创建输出目录
     mkdir -p "$output_dir"
     
-    # 运行对应的标记脚本（强制使用 bash 入口，避免 qupath 作为默认入口拦截参数）
+    # 运行对应的标记脚本，处理该marker目录下的所有.svs文件
     docker run -d --rm \
         -v "/home/zheng:/home/zheng" \
         -v "/mnt/SSD1/zheng:/mnt/SSD1/zheng" \
@@ -46,11 +49,11 @@ start_qupath_container() {
         -p "${base_port}:8080" \
         --entrypoint /bin/bash \
         qupath-v6 \
-        -lc "set -euo pipefail; chmod +x /home/zheng/zheng/rosie_reproduce/core_extraction/tma_qupath_${marker_name}.sh; /home/zheng/zheng/rosie_reproduce/core_extraction/tma_qupath_${marker_name}.sh"
+        -lc "set -euo pipefail; bash tma_qupath_${marker_name}.sh"
 }
 
 # 并行启动容器
-echo "🎯 准备启动 ${NUM_CONTAINERS} 个 QuPath 容器，分别处理不同的标记..."
+echo "🎯 准备启动 ${NUM_CONTAINERS} 个 QuPath 容器，使用简化脚本处理不同的标记..."
 pids=()
 
 for i in $(seq 1 $NUM_CONTAINERS); do

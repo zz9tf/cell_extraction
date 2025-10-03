@@ -34,7 +34,7 @@ class TMACoreAnalyzer:
             base_path: TMA 数据的基础路径
         """
         self.base_path = Path(base_path)
-        self.original_cores_path = self.base_path / "TMA_TumorCenter_Cores"
+        self.original_cores_path = self.base_path / "TMA_TumorCenter_Cores_ori"
         self.processed_cores_path = self.base_path / "TMA_TumorCenter_1024"
         
         # 定义标记类型

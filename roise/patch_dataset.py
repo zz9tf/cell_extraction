@@ -16,6 +16,7 @@ import cv2
 from typing import Tuple, List, Dict, Optional
 import pyarrow.parquet as pq
 import zarr
+from tqdm import tqdm
 
 # 默认配置
 DEFAULT_PATCH_SIZE = 128
@@ -47,50 +48,6 @@ def load_image(image_path: str) -> np.ndarray:
         raise ValueError(f"无法加载图像: {image_path}")
     
     return image
-
-def load_patch_from_zarr(zarr_path: str, image_idx: int, center_x: int, center_y: int, 
-                        patch_size: int = 128) -> np.ndarray:
-    """
-    从zarr数组中直接提取指定位置的图像块
-    
-    Args:
-        zarr_path: zarr文件路径
-        image_idx: 图像索引
-        center_x: 中心点x坐标
-        center_y: 中心点y坐标
-        patch_size: patch大小
-        
-    Returns:
-        提取的图像块 (patch_size, patch_size, 3)
-    """
-    try:
-        # 打开zarr数组
-        zarr_array = zarr.open(zarr_path, mode='r')
-        
-        # 读取完整图像
-        image = zarr_array[image_idx]  # (H, W, 3)
-        H, W, C = image.shape
-        
-        # 计算patch边界
-        half_size = patch_size // 2
-        x0 = max(0, center_x - half_size)
-        y0 = max(0, center_y - half_size)
-        x1 = min(W, center_x + half_size)
-        y1 = min(H, center_y + half_size)
-        
-        # 提取patch
-        patch = image[y0:y1, x0:x1, :]
-        
-        # 如果patch小于指定大小，进行padding
-        if patch.shape[0] < patch_size or patch.shape[1] < patch_size:
-            padded_patch = np.zeros((patch_size, patch_size, C), dtype=patch.dtype)
-            padded_patch[:patch.shape[0], :patch.shape[1], :] = patch
-            patch = padded_patch
-        
-        return patch
-        
-    except Exception as e:
-        raise ValueError(f"从zarr提取patch失败: {e}")
 
 def get_zarr_traceback_info(row: pd.Series, marker: str = 'HE') -> Dict[str, any]:
     """
@@ -137,7 +94,6 @@ class PatchImageDataset(Dataset):
         target_biomarkers: 目标生物标记物列表
         cache_images: 是否缓存图像到内存
         row_group_size: 每次读取的行组大小
-        subset: 子集行索引列表
         use_zarr: 是否使用zarr直接加载（默认: True）
         zarr_marker: 用于加载图像的marker名称（默认: 'HE'）
     """
@@ -150,9 +106,10 @@ class PatchImageDataset(Dataset):
                 target_biomarkers: Optional[List[str]] = None,
                 cache_images: bool = False,
                 row_group_size: int = 10000,
-                subset: Optional[List[str]] = None,
                 use_zarr: bool = True,
-                zarr_marker: str = 'HE'):
+                zarr_marker: str = 'HE',
+                cache_row_groups: bool = False,
+                max_cached_row_groups: int = 10):
         
         self.parquet_path = parquet_path
         self.root_dir = root_dir
@@ -162,21 +119,19 @@ class PatchImageDataset(Dataset):
         self.image_cache = {}  # 图像缓存
         self.target_biomarkers = target_biomarkers
         self.row_group_size = row_group_size
-        self.subset = subset
         self.use_zarr = use_zarr
         self.zarr_marker = zarr_marker
         self.zarr_cache = {}  # zarr数组缓存
-        self.subset_indices = None  # 初始化subset_indices
+        self.image_cache = {}  # 图像数据缓存
+        self.cache_row_groups = cache_row_groups
+        self.max_cached_row_groups = max_cached_row_groups
+        self.row_group_cache = {}  # 行组缓存
         
         # 初始化parquet文件
         self._init_parquet_file()
         
         # 获取生物标记物信息
         self._setup_biomarkers()
-        
-        # 处理subset过滤
-        if self.subset is not None:
-            self._setup_subset_indices()
         
         print(f"📊 流式数据集初始化完成")
         print(f"🧬 目标生物标记物: {self.target_biomarkers}")
@@ -185,8 +140,65 @@ class PatchImageDataset(Dataset):
         print(f"🚀 数据加载方式: {'Zarr直接加载' if self.use_zarr else '图像文件加载'}")
         if self.use_zarr:
             print(f"🎯 Zarr marker: {self.zarr_marker}")
-        if self.subset is not None:
-            print(f"📋 子集过滤: {len(self.subset)} 个ID")
+    
+    def preload_all_patches(self):
+        """预加载所有图片patch到内存"""
+        print("🔄 开始预加载所有图片patch...")
+        
+        # 确保image_cache已初始化
+        if not hasattr(self, 'image_cache'):
+            self.image_cache = {}
+        
+        # 预加载所有样本的图片patch
+        for i in tqdm(range(len(self)), desc="预加载图片patch"):
+            try:
+                # 获取parquet数据
+                actual_idx = i
+                row_group_idx = actual_idx // self.row_group_size
+                
+                if row_group_idx >= self.parquet_file.num_row_groups:
+                    continue
+                
+                # 智能行组缓存
+                if self.cache_row_groups and row_group_idx in self.row_group_cache:
+                    batch_df = self.row_group_cache[row_group_idx]
+                else:
+                    batch_table = self.parquet_file.read_row_group(row_group_idx)
+                    batch_df = batch_table.to_pandas()
+                    
+                    if self.cache_row_groups:
+                        if len(self.row_group_cache) >= self.max_cached_row_groups:
+                            oldest_key = min(self.row_group_cache.keys())
+                            del self.row_group_cache[oldest_key]
+                        self.row_group_cache[row_group_idx] = batch_df
+                
+                # 获取当前行
+                local_idx = actual_idx % self.row_group_size
+                if local_idx >= len(batch_df):
+                    continue
+                
+                row = batch_df.iloc[local_idx]
+                center_x = int(row['center_x'])
+                center_y = int(row['center_y'])
+                
+                # 生成缓存键
+                cache_key = f"{row['patient_id']}_{row['block']}_{center_x}_{center_y}"
+                
+                # 如果还没有缓存，则加载并缓存
+                if cache_key not in self.image_cache:
+                    if self.use_zarr:
+                        patch = self._load_patch_from_zarr(row, center_x, center_y)
+                    else:
+                        patch = self._load_patch_from_image_file(row, center_x, center_y)
+                    
+                    if patch is not None:
+                        self.image_cache[cache_key] = patch
+                        
+            except Exception as e:
+                print(f"⚠️ 预加载第{i}个样本时出错: {e}")
+                continue
+        
+        print(f"✅ 图片patch预加载完成！共缓存 {len(self.image_cache)} 个patch")
     
     def _init_parquet_file(self):
         """初始化parquet文件"""
@@ -255,38 +267,8 @@ class PatchImageDataset(Dataset):
         
         print(f"✅ 使用目标生物标记物: {self.target_biomarkers}")
     
-    def _setup_subset_indices(self):
-        """设置子集索引，用于过滤数据"""
-        if self.subset is None:
-            self.subset_indices = None
-            return
-        
-        print(f"🔍 正在处理子集行索引...")
-        
-        # 将subset转换为整数索引
-        try:
-            # 尝试将subset中的字符串转换为整数索引
-            self.subset_indices = [int(idx) for idx in self.subset]
-        except ValueError:
-            print("⚠️ 错误: subset中的值无法转换为整数索引")
-            print("请确保subset包含的是行索引（整数），例如: [0, 1, 2, 100, 200]")
-            self.subset_indices = None
-            return
-        
-        # 验证索引是否在有效范围内
-        valid_indices = [idx for idx in self.subset_indices if 0 <= idx < self.total_rows]
-        if len(valid_indices) != len(self.subset_indices):
-            invalid_count = len(self.subset_indices) - len(valid_indices)
-            print(f"⚠️ 警告: {invalid_count} 个索引超出范围 [0, {self.total_rows-1}]，已过滤")
-        
-        self.subset_indices = valid_indices
-        print(f"✅ 有效子集索引: {len(self.subset_indices)} 个")
-        
-    
     def __len__(self) -> int:
         """返回数据集大小"""
-        if self.subset_indices is not None:
-            return len(self.subset_indices)
         return self.total_rows
     
     def __getitem__(self, idx: int) -> Optional[Tuple]:
@@ -300,20 +282,30 @@ class PatchImageDataset(Dataset):
             return None
         
         try:
-            # 如果有子集索引，使用子集索引
-            if self.subset_indices is not None:
-                actual_idx = self.subset_indices[idx]
-            else:
-                actual_idx = idx
+            actual_idx = idx
             
             # 计算行组索引
             row_group_idx = actual_idx // self.row_group_size
             if row_group_idx >= self.parquet_file.num_row_groups:
                 return None
             
-            # 使用pyarrow读取行组数据
-            batch_table = self.parquet_file.read_row_group(row_group_idx)
-            batch_df = batch_table.to_pandas()
+            # 智能行组缓存
+            if self.cache_row_groups and row_group_idx in self.row_group_cache:
+                # 从缓存获取
+                batch_df = self.row_group_cache[row_group_idx]
+            else:
+                # 从文件读取
+                batch_table = self.parquet_file.read_row_group(row_group_idx)
+                batch_df = batch_table.to_pandas()
+                
+                # 如果启用缓存，添加到缓存
+                if self.cache_row_groups:
+                    # 如果缓存已满，删除最旧的行组
+                    if len(self.row_group_cache) >= self.max_cached_row_groups:
+                        oldest_key = min(self.row_group_cache.keys())
+                        del self.row_group_cache[oldest_key]
+                    
+                    self.row_group_cache[row_group_idx] = batch_df
             
             # 获取当前行在batch中的索引
             local_idx = actual_idx % self.row_group_size
@@ -372,14 +364,34 @@ class PatchImageDataset(Dataset):
         if cache_key in self.zarr_cache:
             zarr_array = self.zarr_cache[cache_key]
         else:
+            zarr_path = zarr_path.replace("/home/zheng/zheng/mini2/hancock_data/TMA/TMA_TumorCenter_Cores_Zarr_ori", "/home/zheng/zheng/public/hancock_data/TMA_TumorCenter_Cores_Zarr_ori")
             zarr_array = zarr.open(zarr_path, mode='r')
             if self.cache_images:
                 self.zarr_cache[cache_key] = zarr_array
         
-        # 直接提取patch
-        patch = load_patch_from_zarr(zarr_path, image_idx, center_x, center_y, self.patch_size)
-        
-        return patch
+        # 直接从Zarr按需读取小块，避免读取整个图像
+        try:
+            # 计算patch边界
+            half_size = self.patch_size // 2
+            x0 = max(0, center_x - half_size)
+            y0 = max(0, center_y - half_size)
+            x1 = center_x + half_size
+            y1 = center_y + half_size
+            
+            # 直接从Zarr读取需要的patch区域
+            # 使用切片索引，只读取需要的部分
+            patch = zarr_array[image_idx, y0:y1, x0:x1, :]
+            
+            # 如果patch小于指定大小，进行padding
+            if patch.shape[0] < self.patch_size or patch.shape[1] < self.patch_size:
+                padded_patch = np.zeros((self.patch_size, self.patch_size, 3), dtype=patch.dtype)
+                padded_patch[:patch.shape[0], :patch.shape[1], :] = patch
+                patch = padded_patch
+            
+            return patch
+            
+        except Exception as e:
+            raise ValueError(f"从zarr提取patch失败: {e}")
     
     def _load_patch_from_image_file(self, row: pd.Series, center_x: int, center_y: int) -> np.ndarray:
         """从图像文件加载patch（传统方式）"""
@@ -710,7 +722,6 @@ def test_dataset_with_real_image(image_path: str, patch_size: int = 128,
 def test_with_parquet_file(parquet_path: str, image_root_dir: str = None, 
                           patch_size: int = 128, 
                           target_biomarkers: Optional[List[str]] = None,
-                          subset: Optional[List[str]] = None,
                           use_zarr: bool = True,
                           zarr_marker: str = 'HE'):
     """使用parquet文件测试数据集（流式读取）"""
@@ -732,7 +743,6 @@ def test_with_parquet_file(parquet_path: str, image_root_dir: str = None,
             transform=None,  # 不使用变换以便观察原始数据
             cache_images=False,  # 对于大数据集，不缓存图像
             target_biomarkers=target_biomarkers,
-            subset=subset,  # 子集过滤
             use_zarr=use_zarr,  # 使用zarr加载
             zarr_marker=zarr_marker  # zarr marker
         )
@@ -796,7 +806,6 @@ def main():
     parser.add_argument('--patch-size', type=int, default=128, help='patch尺寸')
     parser.add_argument('--rgb-format', action='store_true', help='使用RGB格式的测试数据')
     parser.add_argument('--target-biomarkers', nargs='+', help='目标生物标记物列表，例如: --target-biomarkers CD3 CD8')
-    parser.add_argument('--subset', nargs='+', help='子集行索引列表，例如: --subset 0 1 2 100 200')
     parser.add_argument('--use-zarr', action='store_true', default=True, help='使用zarr直接加载（默认: True）')
     parser.add_argument('--use-image-files', action='store_true', help='使用图像文件加载（覆盖zarr设置）')
     parser.add_argument('--zarr-marker', type=str, default='HE', help='用于加载图像的zarr marker名称（默认: HE）')
@@ -811,7 +820,6 @@ def main():
             args.image_root, 
             args.patch_size, 
             args.target_biomarkers, 
-            args.subset,
             use_zarr,
             args.zarr_marker
         )
@@ -832,8 +840,5 @@ def main():
         print("  python patch_dataset.py --parquet /path/to/data.parquet --zarr-marker CD3")
         print("  # 传统图像文件加载:")
         print("  python patch_dataset.py --parquet /path/to/data.parquet --image-root /path/to/images --use-image-files")
-        print("  # 其他选项:")
-        print("  python patch_dataset.py --parquet /path/to/data.parquet --subset 0 1 2 100 200")
-
 if __name__ == '__main__':
     main()
